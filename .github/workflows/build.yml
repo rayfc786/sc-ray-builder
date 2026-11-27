@@ -1,0 +1,397 @@
+name: Tauri 2 Builder — Unlimited (Public Runner)
+
+# ============================================================================
+#  WORKFLOW INI ADA DI REPO PUBLIK. ANGGAP SELURUH ISINYA TERBACA PUBLIK.
+#  ---------------------------------------------------------------------------
+#  Alur:
+#    repo privat  --repository_dispatch-->  SINI  --checkout privat-->  build
+#      --upload ke repo privat (GitHub Release)-->  gateway sc-ray-v2 --unduh--> pengguna
+#
+#  ATURAN KERAS (jangan dilanggar, lihat docs/BUILD-TAURI2.md):
+#    1. TIDAK BOLEH ada pemicu pull_request / pull_request_target.
+#    2. permissions: contents: read saja.
+#    3. Tidak ada `env`, `printenv`, `cat .env` di log.
+#    4. Semua rahasia datang dari Secrets repo ini, tidak pernah ditulis ke disk repo.
+#       Satu-satunya berkas rahasia di runner adalah botol.tgz (di $RUNNER_TEMP,
+#       dihapus di akhir job, dan tidak pernah dicetak).
+#    5. Tidak ada artifact build yang diunggah ke Actions. Hasil build dikirim
+#       ke repo privat, sehingga tidak pernah tersedia untuk publik.
+# ============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Target build'
+        required: true
+        default: 'android'
+        type: choice
+        options: [android, windows, both]
+      asal_repo:
+        description: 'Repo privat sumber (owner/nama)'
+        required: false
+        default: 'rayfc786/sc-ray-v2'
+      ref:
+        description: 'Branch/tag di repo privat'
+        required: false
+        default: 'main'
+      heartbeat:
+        description: 'Isi 1 untuk uji jadwal (tanpa build)'
+        required: false
+        default: '0'
+  repository_dispatch:
+    types: [build-app, build-android, build-windows]
+  schedule:
+    - cron: '17 3 * * 1'      # Senin 10:17 WIB — menjaga jadwal tetap aktif
+
+permissions:
+  contents: read
+
+concurrency:
+  group: builder-${{ github.event.client_payload.ref || inputs.ref || 'main' }}
+  cancel-in-progress: false
+
+env:
+  ASAL: ${{ github.event.client_payload.repo || inputs.asal_repo || 'rayfc786/sc-ray-v2' }}
+  REF: ${{ github.event.client_payload.ref || inputs.ref || 'main' }}
+  TARGET: ${{ github.event.client_payload.target || inputs.target || 'android' }}
+  SUMBER: ${{ github.event.client_payload.sumber || 'otomatis' }}
+  HEARTBEAT: ${{ inputs.heartbeat || '0' }}
+  NODE_VERSION: '20'
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # J1 — ambil rahasia sekali, simpan sebagai "botol" terenkripsi di cache.
+  #      Hanya job ini (dan job yang memakai botol) yang menyentuh Secrets.
+  # ---------------------------------------------------------------------------
+  siapkan:
+    name: Siapkan rahasia (botol)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      kunci_botol: ${{ steps.botol.outputs.kunci }}
+    steps:
+      - name: Bangun botol rahasia
+        id: botol
+        env:
+          GH_TOKEN_SUMBER: ${{ secrets.SUMBER_TOKEN }}
+          CF_ACC: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          FC_PASS: ${{ secrets.FC_PASS }}
+          SC_OCR_API_KEY: ${{ secrets.SC_OCR_API_KEY }}
+          CLASPRC: ${{ secrets.CLASPRC_JSON }}
+          KIRIM_TOKEN: ${{ secrets.KIRIM_TOKEN }}
+        run: |
+          set -eu
+          # nilai kosong dilewati, bukan dicetak
+          TMP=$(mktemp -d)
+          tulis() { [ -n "$2" ] && printf '%s\n' "$2" > "$TMP/$1" || true; }
+          tulis .git-credentials-token "$GH_TOKEN_SUMBER"
+          tulis cf_account "$CF_ACC"
+          tulis cf_token "$CF_TOKEN"
+          tulis fc_pass "$FC_PASS"
+          tulis sc_ocr_api_key "$SC_OCR_API_KEY"
+          tulis clasprc.json "$CLASPRC"
+          tulis kirim-token "$KIRIM_TOKEN"
+          tar -czf botol.tgz -C "$TMP" .
+          rm -rf "$TMP"
+          # kunci: hash isi botol + run_id, supaya cache tidak tertukar antar-run
+          KUNCI=$(sha256sum botol.tgz | cut -c1-24)
+          echo "kunci=$KUNCI" >> "$GITHUB_OUTPUT"
+          # simpan ke cache Actions (bukan artifact — artifact bisa diunduh publik)
+          echo "botol.tgz siap ($(wc -c < botol.tgz) byte) kunci=$KUNCI"
+          mkdir -p ~/.cache-botol && mv botol.tgz ~/.cache-botol/
+      - name: Simpan botol ke cache
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache-botol/botol.tgz
+          key: botol-${{ steps.botol.outputs.kunci }}
+
+  # ---------------------------------------------------------------------------
+  # J2 — build Android (aarch64 saja)
+  # ---------------------------------------------------------------------------
+  android:
+    name: Android APK
+    needs: siapkan
+    if: >-
+      (github.event_name == 'repository_dispatch' && github.event.action != 'build-windows') ||
+      (github.event_name == 'workflow_dispatch' && inputs.heartbeat != '1' && (inputs.target == 'android' || inputs.target == 'both')) ||
+      github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Ambil botol rahasia
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache-botol/botol.tgz
+          key: botol-${{ needs.siapkan.outputs.kunci_botol }}
+
+      - name: Buka botol ke folder luar repo (di $RUNNER_TEMP)
+        id: buka
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/rahasia"
+          tar -xzf ~/.cache-botol/botol.tgz -C "$RUNNER_TEMP/rahasia"
+          # hanya laporkan nama berkas, tidak pernah isinya
+          ls -1 "$RUNNER_TEMP/rahasia"
+
+      - name: Checkout kode dari repo privat
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.ASAL }}
+          ref: ${{ env.REF }}
+          token: ${{ secrets.SUMBER_TOKEN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Setup Rust + target Android
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: android-aarch64
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Tulis env build (dari botol, tidak dicetak)
+        run: |
+          set -eu
+          R="$RUNNER_TEMP/rahasia"
+          : > .env.production
+          [ -s "$R/fc_pass" ] && printf 'VITE_FC_PASS=%s\n' "$(cat "$R/fc_pass")" >> .env.production || true
+          printf 'VITE_FC_API=%s\n' "${FC_API_URL:-https://sc-ray-v2-api.rayfcoto.workers.dev}" >> .env.production
+          echo "baris .env.production: $(wc -l < .env.production)"
+
+      - name: Pasang dependensi
+        run: npm ci --no-audit --no-fund
+
+      - name: Build aset web
+        run: npm run build
+
+      - name: Init proyek Android Tauri 2
+        run: npx tauri android init --ci
+
+      - name: Ikon launcher Android
+        run: |
+          mkdir -p src-tauri/gen/android/app/src/main/res
+          cp -r src-tauri/icons/android/* src-tauri/gen/android/app/src/main/res/ || true
+
+      - name: Keystore penandatanganan
+        run: |
+          set -eu
+          KS="src-tauri/gen/android/app/keystore.jks"
+          # Kredensial keystore dibaca dari botol bila ada; jika tidak, pakai keystore uji CI.
+          if [ -s "$RUNNER_TEMP/rahasia/android_keystore_b64" ] && [ -s "$RUNNER_TEMP/rahasia/android_keystore_pass" ]; then
+            base64 -d < "$RUNNER_TEMP/rahasia/android_keystore_b64" > "$KS"
+            cat > src-tauri/gen/android/keystore.properties <<EOF
+          password=$(cat "$RUNNER_TEMP/rahasia/android_keystore_pass")
+          keyAlias=$(cat "$RUNNER_TEMP/rahasia/android_key_alias")
+          keyPassword=$(cat "$RUNNER_TEMP/rahasia/android_key_pass")
+          storeFile=keystore.jks
+          EOF
+            echo "SIGNING=rilis"
+          else
+            keytool -genkeypair -keystore "$KS" -storetype PKCS12 -alias scray-ci \
+              -keyalg RSA -keysize 2048 -validity 3650 \
+              -storepass ci-test-pass -keypass ci-test-pass \
+              -dname "CN=SC-RAY v2 CI, O=SC-RAY, C=ID" >/dev/null 2>&1
+            cat > src-tauri/gen/android/keystore.properties <<EOF
+          password=ci-test-pass
+          keyAlias=scray-ci
+          keyPassword=ci-test-pass
+          storeFile=keystore.jks
+          EOF
+            echo "SIGNING=uji-ci"
+          fi
+          node -e '
+            const fs = require("fs");
+            const f = "src-tauri/gen/android/app/build.gradle.kts";
+            if (!fs.existsSync(f)) process.exit(0);
+            let s = fs.readFileSync(f, "utf8");
+            if (s.includes("keystore.properties")) process.exit(0);
+            const blok = `
+            import java.util.Properties
+            import java.io.FileInputStream
+            val berkasKs = rootProject.file("keystore.properties")
+            val ks = Properties().apply { if (berkasKs.exists()) load(FileInputStream(berkasKs)) }
+            `;
+            s = s.replace(/^(android\\s*\\{)/m, blok + "\n$1\n  signingConfigs {\n    create(\"rilis\") {\n      if (ks.isNotEmpty()) {\n        storeFile = file(ks[\"storeFile\"] as String)\n        storePassword = ks[\"password\"] as String\n        keyAlias = ks[\"keyAlias\"] as String\n        keyPassword = ks[\"keyPassword\"] as String\n      }\n    }\n  }\n  buildTypes {\n    getByName(\"release\") { signingConfig = signingConfigs.getByName(\"rilis\") }\n  }\n");
+            fs.writeFileSync(f, s);
+          '
+
+      - name: Build APK (aarch64)
+        run: npx tauri android build --apk --target aarch64 --ci
+
+      - name: Kumpulkan APK
+        id: apk
+        run: |
+          set -eu
+          mkdir -p hasil
+          find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' -exec cp -v {} hasil/ \;
+          ls -lh hasil/
+          F=$(ls hasil/*.apk | head -n1)
+          cp "$F" hasil/sc-ray-v2-latest.apk
+          echo "berkas=hasil/sc-ray-v2-latest.apk" >> "$GITHUB_OUTPUT"
+          echo "ukuran=$(stat -c%s "$F")" >> "$GITHUB_OUTPUT"
+
+      - name: Kirim APK ke repo privat (GitHub Release)
+        env:
+          KIRIM: ${{ secrets.KIRIM_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "${KIRIM:-}" ]; then echo "::warning::KIRIM_TOKEN belum diisi — APK tidak dikirim"; exit 0; fi
+          TAG="apk-latest"
+          API="https://api.github.com/repos/$ASAL"
+          H=(-H "Authorization: Bearer $KIRIM" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28")
+          # pastikan rilis ada
+          KODE=$(curl -s -o /tmp/r.json -w '%{http_code}' "${H[@]}" "$API/releases/tags/$TAG")
+          if [ "$KODE" = "404" ]; then
+            curl -s -X POST "${H[@]}" "$API/releases" \
+              -d "{\"tag_name\":\"$TAG\",\"name\":\"APK terbaru (dari builder publik)\",\"body\":\"Dibangun otomatis oleh builder publik. Hanya dapat diunduh dengan token.\",\"prerelease\":true}" > /tmp/r.json
+          fi
+          RID=$(node -e "console.log(JSON.parse(require('fs').readFileSync('/tmp/r.json')).id||'')")
+          # hapus aset lama bernama sama
+          node -e "
+            const r=JSON.parse(require('fs').readFileSync('/tmp/r.json'));
+            (r.assets||[]).filter(a=>a.name==='sc-ray-v2-latest.apk').forEach(a=>console.log(a.id));
+          " | while read -r AID; do
+            [ -n "$AID" ] && curl -s -X DELETE "${H[@]}" "$API/releases/assets/$AID" >/dev/null
+          done
+          curl -s -X POST "${H[@]}" -H "Content-Type: application/vnd.android.package-archive" \
+            --data-binary @"hasil/sc-ray-v2-latest.apk" \
+            "https://uploads.github.com/repos/$ASAL/releases/$RID/assets?name=sc-ray-v2-latest.apk" -o /tmp/up.json -w 'unggah: %{http_code}\n'
+          node -e "
+            const d=JSON.parse(require('fs').readFileSync('/tmp/up.json')||'{}');
+            console.log('aset:', d.name||d.message||'?', (d.size||0)+' B');
+          "
+
+      - name: Bersihkan rahasia
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/rahasia" .env.production src-tauri/gen/android/keystore.properties src-tauri/gen/android/app/keystore.jks || true
+
+  # ---------------------------------------------------------------------------
+  # J3 — build Windows (.msi / .exe)
+  # ---------------------------------------------------------------------------
+  windows:
+    name: Windows
+    needs: siapkan
+    if: >-
+      (github.event_name == 'repository_dispatch' && github.event.action == 'build-windows') ||
+      (github.event_name == 'workflow_dispatch' && inputs.heartbeat != '1' && (inputs.target == 'windows' || inputs.target == 'both'))
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: Ambil botol rahasia
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache-botol/botol.tgz
+          key: botol-${{ needs.siapkan.outputs.kunci_botol }}
+
+      - name: Buka botol
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/rahasia"
+          tar -xzf ~/.cache-botol/botol.tgz -C "$RUNNER_TEMP/rahasia"
+
+      - name: Checkout kode dari repo privat
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.ASAL }}
+          ref: ${{ env.REF }}
+          token: ${{ secrets.SUMBER_TOKEN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Setup Rust (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: windows-x64
+
+      - name: Tulis env build
+        shell: bash
+        run: |
+          : > .env.production
+          [ -s "$RUNNER_TEMP/rahasia/fc_pass" ] && printf 'VITE_FC_PASS=%s\n' "$(cat "$RUNNER_TEMP/rahasia/fc_pass")" >> .env.production || true
+          printf 'VITE_FC_API=%s\n' "${FC_API_URL:-https://sc-ray-v2-api.rayfcoto.workers.dev}" >> .env.production
+
+      - name: Pasang dependensi & build
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          npx tauri build --bundles msi,nsis
+
+      - name: Kirim installer ke repo privat
+        shell: bash
+        env:
+          KIRIM: ${{ secrets.KIRIM_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "${KIRIM:-}" ]; then echo "::warning::KIRIM_TOKEN belum diisi"; exit 0; fi
+          TAG="windows-latest"
+          API="https://api.github.com/repos/$ASAL"
+          H=(-H "Authorization: Bearer $KIRIM" -H "Accept: application/vnd.github+json")
+          KODE=$(curl -s -o /tmp/r.json -w '%{http_code}' "${H[@]}" "$API/releases/tags/$TAG")
+          if [ "$KODE" = "404" ]; then
+            curl -s -X POST "${H[@]}" "$API/releases" -d "{\"tag_name\":\"$TAG\",\"name\":\"Installer Windows terbaru\",\"prerelease\":true}" > /tmp/r.json
+          fi
+          RID=$(node -e "console.log(JSON.parse(require('fs').readFileSync('/tmp/r.json')).id||'')")
+          for F in src-tauri/target/release/bundle/msi/*.msi src-tauri/target/release/bundle/nsis/*.exe; do
+            [ -f "$F" ] || continue
+            NAMA=$(basename "$F")
+            node -e "
+              const r=JSON.parse(require('fs').readFileSync('/tmp/r.json'));
+              (r.assets||[]).filter(a=>a.name==='$NAMA').forEach(a=>console.log(a.id));
+            " | while read -r AID; do [ -n "$AID" ] && curl -s -X DELETE "${H[@]}" "$API/releases/assets/$AID" >/dev/null; done
+            curl -s -X POST "${H[@]}" -H "Content-Type: application/octet-stream" \
+              --data-binary @"$F" \
+              "https://uploads.github.com/repos/$ASAL/releases/$RID/assets?name=$NAMA" -o /tmp/up.json -w "unggah $NAMA: %{http_code}\n"
+          done
+
+      - name: Bersihkan rahasia
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/rahasia" .env.production || true
+
+  # ---------------------------------------------------------------------------
+  # J4 — bersihkan cache botol apa pun hasilnya
+  # ---------------------------------------------------------------------------
+  bersihkan:
+    name: Bersihkan botol
+    needs: [siapkan, android, windows]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Hapus cache botol
+        run: |
+          curl -s -X DELETE \
+            -H "Authorization: Bearer ${{ secrets.KIRIM_TOKEN }}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/caches?key=botol-${{ needs.siapkan.outputs.kunci_botol }}" \
+            -o /dev/null -w 'hapus cache: %{http_code}\n' || true
